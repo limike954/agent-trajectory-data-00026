@@ -1,0 +1,24 @@
+FROM python:3.11-slim
+
+LABEL org.opencontainers.image.source="https://github.com/limike954/agent-trajectory-data-00026"
+LABEL org.opencontainers.image.url="https://github.com/limike954/agent-trajectory-data-00026"
+LABEL org.opencontainers.image.description="A configurable linter for agent skills, plugins, and AI coding assistant context"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+
+# Set working directory
+WORKDIR /app
+
+# Copy package files
+COPY pyproject.toml /app/pyproject.toml
+COPY README.md /app/README.md
+COPY src/ /app/src/
+
+# Install the package
+RUN pip install --no-cache-dir /app
+
+# Set default working directory for linting
+WORKDIR /workspace
+
+# Run linter by default
+ENTRYPOINT ["skillsaw"]
+CMD []

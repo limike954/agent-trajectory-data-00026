@@ -1,0 +1,312 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Integration steps clone and lint third-party repositories. Linting can
+# execute repo-provided code (custom rules), so cap the token at read-only
+# and never persist credentials into checkouts (see THREAT_MODEL.md T1/T9).
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pytest pytest-cov
+
+      - name: Run tests
+        run: |
+          pytest tests/ -v --cov=src/skillsaw --cov-report=xml --cov-report=term
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        if: matrix.python-version == '3.11'
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "black>=26,<27" flake8
+
+      - name: Check formatting with black
+        run: black --check src/ tests/
+
+      - name: Lint with flake8
+        run: |
+          # Stop the build if there are Python syntax errors or undefined names
+          flake8 src/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Exit-zero treats all errors as warnings
+          flake8 src/ tests/ --count --exit-zero --max-complexity=10 --max-line-length=100 --statistics
+
+  verify-update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e '.[dev]'
+
+      - name: Install uv (for APM)
+        uses: astral-sh/setup-uv@v6
+
+      - name: Run make update
+        run: make update
+
+      - name: Check for uncommitted changes
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "make update produced changes that were not committed:"
+            git diff
+            git status
+            exit 1
+          fi
+
+  integration:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Test --version
+        run: skillsaw --version
+
+      - name: Test list-rules
+        run: skillsaw list-rules
+
+      - name: Test init
+        run: |
+          cd /tmp
+          skillsaw init
+          test -f .skillsaw.yaml
+
+      - name: Test claudelint shim
+        run: |
+          claudelint --version 2>&1 | grep -q "renamed"
+
+      - name: Create test plugin and lint it
+        run: |
+          mkdir -p /tmp/test-plugin/.claude-plugin
+          mkdir -p /tmp/test-plugin/commands
+
+          # Create plugin.json
+          cat > /tmp/test-plugin/.claude-plugin/plugin.json << 'EOF'
+          {
+            "name": "test-plugin",
+            "description": "A test plugin",
+            "version": "1.0.0",
+            "author": {"name": "Test"}
+          }
+          EOF
+
+          # Create command
+          cat > /tmp/test-plugin/commands/test.md << 'EOF'
+          ---
+          description: Test command
+          ---
+
+          ## Name
+          test-plugin:test
+
+          ## Synopsis
+          ```
+          /test-plugin:test
+          ```
+
+          ## Description
+          Test command
+
+          ## Implementation
+          Do something
+          EOF
+
+          # Lint it
+          skillsaw /tmp/test-plugin
+
+          # Should pass with no errors
+          if [ $? -ne 0 ]; then
+            echo "Linting failed!"
+            exit 1
+          fi
+
+      - name: Test openshift-eng/ai-helpers
+        run: |
+          git clone https://github.com/openshift-eng/ai-helpers.git /tmp/ai-helpers
+
+          # --no-custom-rules: never execute repo-provided Python from
+          # third-party clones in CI (THREAT_MODEL.md T1). This also makes
+          # ai-helpers' plugins-doc-up-to-date custom rule a non-issue.
+          skillsaw --format json --no-custom-rules /tmp/ai-helpers | python3 -c "
+          import sys, json
+          r = json.load(sys.stdin)
+          assert r['stats']['plugins'] > 0, 'no plugins scanned'
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          assert r['summary']['errors'] == 0, f\"unexpected errors: {r['summary']['errors']}\"
+          assert r['summary']['warnings'] == 0, f\"unexpected warnings: {r['summary']['warnings']}\"
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test auth0/agent-skills
+        run: |
+          git clone https://github.com/auth0/agent-skills.git /tmp/agent-skills
+
+          skillsaw --format json --no-custom-rules /tmp/agent-skills | python3 -c "
+          import sys, json
+          r = json.load(sys.stdin)
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          assert r['summary']['errors'] == 0, f\"unexpected errors: {r['summary']['errors']}\"
+          assert r['summary']['warnings'] == 0, f\"unexpected warnings: {r['summary']['warnings']}\"
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test opendatahub-io/agent-eval-harness
+        run: |
+          git clone https://github.com/opendatahub-io/agent-eval-harness.git /tmp/agent-eval-harness
+
+          skillsaw --format json --no-custom-rules /tmp/agent-eval-harness | python3 -c "
+          import sys, json
+          r = json.load(sys.stdin)
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          assert r['summary']['errors'] == 0, f\"unexpected errors: {r['summary']['errors']}\"
+          assert r['summary']['warnings'] == 0, f\"unexpected warnings: {r['summary']['warnings']}\"
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test kubernetes-sigs/maintainer-tools
+        run: |
+          git clone https://github.com/kubernetes-sigs/maintainer-tools.git /tmp/maintainer-tools
+
+          skillsaw --format json --no-custom-rules /tmp/maintainer-tools | python3 -c "
+          import sys, json
+          r = json.load(sys.stdin)
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          assert r['summary']['errors'] == 0, f\"unexpected errors: {r['summary']['errors']}\"
+          assert r['summary']['warnings'] == 0, f\"unexpected warnings: {r['summary']['warnings']}\"
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test RedHatProductSecurity/prodsec-skills
+        run: |
+          git clone https://github.com/RedHatProductSecurity/prodsec-skills.git /tmp/prodsec-skills
+
+          skillsaw --format json --no-custom-rules /tmp/prodsec-skills | python3 -c "
+          import sys, json
+          r = json.load(sys.stdin)
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          assert r['summary']['errors'] == 0, f\"unexpected errors: {r['summary']['errors']}\"
+          assert r['summary']['warnings'] == 0, f\"unexpected warnings: {r['summary']['warnings']}\"
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test jeremylongshore/claude-code-plugins-plus-skills (huge marketplace)
+        run: |
+          git clone --depth 1 https://github.com/jeremylongshore/claude-code-plugins-plus-skills.git /tmp/ccpps
+
+          # ~445 plugins, ~3.6k skills, ~11.5k markdown files. This repo does
+          # NOT need to lint clean — it guards against crashes and performance
+          # regressions: before the broken-link walk cache and skill-nesting
+          # fixes it took >3.5 minutes locally. It lints in ~56s on a runner,
+          # so the 120s budget allows ~2x variance while failing on any real
+          # slowdown.
+          rc=0
+          timeout 120 skillsaw --format json --no-custom-rules /tmp/ccpps > /tmp/ccpps.json || rc=$?
+          if [ "$rc" -gt 1 ]; then
+            echo "skillsaw crashed or blew the 120s budget (rc=$rc)"
+            exit 1
+          fi
+
+          python3 -c "
+          import json
+          r = json.load(open('/tmp/ccpps.json'))
+          assert r['stats']['plugins'] > 100, f\"expected hundreds of plugins, got {r['stats']['plugins']}\"
+          assert r['stats']['skills'] > 1000, f\"expected thousands of skills, got {r['stats']['skills']}\"
+          assert r['stats']['rules_run'] > 0, 'no rules ran'
+          crashes = [v for v in r['violations'] if v['rule_id'] == 'rule-execution-error']
+          assert not crashes, f'rules crashed: {crashes}'
+          print(f\"Scanned {r['stats']['plugins']} plugins, {r['stats']['skills']} skills, \"
+                f\"{len(r['violations'])} violations, {r['stats']['rules_run']} rules\")
+          "
+
+      - name: Test --output flag with multiple formats
+        run: |
+          git clone https://github.com/openshift-eng/ai-helpers.git /tmp/ai-helpers-output 2>/dev/null || true
+
+          skillsaw --no-custom-rules --output /tmp/report.json --output /tmp/report.sarif --output /tmp/report.html /tmp/ai-helpers
+
+          python3 -c "
+          import json, os
+
+          for f in ['/tmp/report.json', '/tmp/report.sarif', '/tmp/report.html']:
+              assert os.path.exists(f), f'{f} not created'
+              assert os.path.getsize(f) > 0, f'{f} is empty'
+
+          with open('/tmp/report.json') as f:
+              data = json.load(f)
+              assert 'stats' in data
+              assert 'violations' in data
+
+          with open('/tmp/report.sarif') as f:
+              sarif = json.load(f)
+              assert sarif['version'] == '2.1.0'
+              assert len(sarif['runs']) == 1
+
+          print('All output files validated successfully')
+          "
