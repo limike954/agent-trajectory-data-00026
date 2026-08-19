@@ -36,7 +36,11 @@ def path_matches_patterns(path: Path, root: Path, patterns: List[str]) -> bool:
         rel = str(path.resolve().relative_to(root))
     except ValueError:
         return False
-    return any(fnmatch.fnmatch(rel, pat) for pat in patterns)
+    return any(
+        fnmatch.fnmatch(rel, pat)
+        or (pat.startswith("**/") and fnmatch.fnmatch(rel, pat.removeprefix("**/")))
+        for pat in patterns
+    )
 
 
 class RepositoryType(Enum):
